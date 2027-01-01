@@ -16,30 +16,69 @@ from .exceptions import XhsApiError
 
 logger = logging.getLogger(__name__)
 
-# Regex to extract the __INITIAL_STATE__ JSON blob from the HTML.
-_STATE_PATTERN = re.compile(r"window\.__INITIAL_STATE__=({.*?})\s*</script>", re.DOTALL)
+# Patterns to locate serialized state objects embedded in SSR HTML.
+_STATE_ASSIGN_PATTERN = re.compile(r"window\.__INITIAL_STATE__\s*=\s*")
 _SSR_STATE_PATTERN = re.compile(
     r"window\.__INITIAL_SSR_STATE__\s*=\s*(\{[\s\S]*?\})\s*(?:;|</script>)",
     re.DOTALL,
 )
+_JS_TOKEN_PATTERN = re.compile(
+    r'"(?:\\.|[^"\\])*"|\bundefined\b|\bvoid\s+0\b|-?\bInfinity\b|\bNaN\b'
+)
+
+
+def _extract_balanced_object(text: str, start: int) -> str | None:
+    """Extract a balanced `{...}` JS object literal starting at `start`."""
+    if start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    return None
+
+
+def _sanitize_js_object_to_json(raw: str) -> str:
+    """Replace bare JS non-JSON tokens outside string literals with `null`."""
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith('"'):
+            return token
+        return "null"
+
+    return _JS_TOKEN_PATTERN.sub(_replace, raw)
 
 
 def parse_initial_state(html: str) -> dict[str, Any]:
     """Extract and parse `window.__INITIAL_STATE__` from an XHS note page.
 
     The server-rendered HTML contains a global state object with note data.
-    XHS uses bare `undefined` values in the JS object which are not valid JSON,
-    so we replace them before parsing.
+    XHS uses bare JS values (such as `undefined` or `void 0`) in the JS object
+    which are not valid JSON, so we sanitize them outside string literals before parsing.
     """
-    match = _STATE_PATTERN.search(html)
-    if not match:
+    match = _STATE_ASSIGN_PATTERN.search(html)
+    raw = _extract_balanced_object(html, match.end()) if match else None
+    if not raw:
         raise XhsApiError("Could not parse __INITIAL_STATE__ from HTML")
 
-    raw = match.group(1)
-
-    # Replace bare `undefined` with empty string (not valid JSON)
-    cleaned = re.sub(r":\s*undefined", ':""', raw)
-    cleaned = re.sub(r",\s*undefined", ',""', cleaned)
+    cleaned = _sanitize_js_object_to_json(raw)
 
     try:
         return json.loads(cleaned)
@@ -56,7 +95,8 @@ def extract_note_from_state(
     The state structure is:
         state.note.noteDetailMap[note_id].note -> full note object
     """
-    detail_map = state.get("note", {}).get("noteDetailMap", {})
+    note_section = state.get("note")
+    detail_map = note_section.get("noteDetailMap") if isinstance(note_section, dict) else None
     if not detail_map:
         raise XhsApiError("Note not found in HTML state: empty noteDetailMap")
 
